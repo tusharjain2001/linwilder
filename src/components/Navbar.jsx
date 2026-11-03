@@ -8,7 +8,7 @@ import facebookIcon from '../assets/images/facebook-navbar.svg';
 
 const navLinks = [
   { label: 'Home', path: '/' },
-  { label: 'Book', path: '/book' },
+  { label: 'Books', path: '/book' },
   { label: 'About', path: '/about' },
   { label: 'Sunday Reflections', path: '/sunday-reflections' },
   { label: 'Review', path: '/review' },
