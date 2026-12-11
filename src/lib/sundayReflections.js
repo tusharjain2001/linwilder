@@ -1,6 +1,23 @@
 const WORDPRESS_SITE_URL = import.meta.env.VITE_WORDPRESS_SITE_URL || 'https://blog.linwilder.com';
 const WORDPRESS_CATEGORY = import.meta.env.VITE_WORDPRESS_CATEGORY || '';
 
+// In production, reads go through /api/wp, which keeps a cached copy of the
+// WordPress answers on Vercel so readers don't wait on the blog's host. If the
+// proxy fails for any reason, the page asks WordPress directly instead.
+const USE_PROXY = import.meta.env.PROD;
+const PROXY_TIMEOUT_MS = 15000;
+
+// Only what the cards render. Embedding every post's categories and tags
+// (wp:term) and the full post body made a page of 6 posts about 730 KB, most of
+// it Yoast SEO metadata repeated on each embedded term.
+const POST_FIELDS = 'id,slug,title,excerpt,date,date_gmt,link,categories,_links,_embedded';
+const POST_EMBEDS = 'author,wp:featuredmedia';
+
+const CATEGORIES_ERROR =
+  'Failed to load WordPress categories. If this app is hosted on a different domain, WordPress CORS may need to be enabled.';
+const POSTS_ERROR =
+  'Failed to load WordPress posts directly. If this app is hosted on a different domain, WordPress CORS may need to be enabled.';
+
 const ALLOWED_CATEGORIES = [
   'atheism',
   'Christianity',
@@ -26,8 +43,7 @@ const ALLOWED_CATEGORIES = [
 
 const ALLOWED_CATEGORIES_LOWER = new Set(ALLOWED_CATEGORIES.map((n) => n.toLowerCase()));
 
-const categoriesPromiseCache = new Map();
-const categoryIdPromiseCache = new Map();
+let allCategoriesPromise = null;
 const postsPagePromiseCache = new Map();
 
 function decodeHtmlEntities(input = '') {
@@ -48,9 +64,9 @@ function repairMojibake(input = '') {
   return input
     .replace(/Ã¢â‚¬â„¢/g, "'")
     .replace(/Ã¢â‚¬Å“/g, '"')
-    .replace(/Ã¢â‚¬Â/g, '"')
+    .replace(/Ã¢â‚¬Â/g, '"')
     .replace(/Ã¢â‚¬Â¦/g, '...')
-    .replace(/Ã¢â‚¬â€/g, '-')
+    .replace(/Ã¢â‚¬â€/g, '-')
     .replace(/Ã¢â‚¬â€œ/g, '-')
     .replace(/Ã‚/g, '');
 }
@@ -61,17 +77,6 @@ function stripHtml(input = '') {
     .replace(/\[\s*\.\.\.\s*\]/g, '...')
     .replace(/\s+/g, ' ')
     .trim();
-}
-
-function getEmbeddedTerms(post) {
-  return post?._embedded?.['wp:term']?.flatMap((group) => group ?? []) ?? [];
-}
-
-function getCategories(post) {
-  return getEmbeddedTerms(post)
-    .filter((term) => term?.taxonomy === 'category')
-    .map((term) => term.name)
-    .filter(Boolean);
 }
 
 function toHttps(url) {
@@ -99,9 +104,11 @@ function formatDate(dateValue) {
   }).format(new Date(dateValue));
 }
 
-function normalizePost(post) {
+function normalizePost(post, categoryNamesById) {
   const publishedAt = post.date_gmt ? `${post.date_gmt}Z` : post.date;
-  const categories = getCategories(post);
+  const categories = (post.categories ?? [])
+    .map((id) => categoryNamesById.get(id))
+    .filter(Boolean);
 
   return {
     id: post.id,
@@ -118,17 +125,83 @@ function normalizePost(post) {
   };
 }
 
-async function fetchJson(url, errorMessage) {
-  const response = await fetch(url);
+async function fetchWithTimeout(url, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    return await fetch(url, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function requestWordPress(resource, params) {
+  const query = new URLSearchParams(params);
+
+  if (USE_PROXY) {
+    try {
+      const response = await fetchWithTimeout(
+        `/api/wp?resource=${resource}&${query}`,
+        PROXY_TIMEOUT_MS,
+      );
+
+      if (response.ok && response.headers.get('content-type')?.includes('application/json')) {
+        return response;
+      }
+    } catch {
+      // The direct request below is the fallback.
+    }
+  }
+
+  const url = new URL(`/wp-json/wp/v2/${resource}`, WORDPRESS_SITE_URL);
+  url.search = query.toString();
+
+  return fetch(url);
+}
+
+async function fetchJson(resource, params, errorMessage) {
+  const response = await requestWordPress(resource, params);
 
   if (!response.ok) {
     throw new Error(errorMessage);
   }
 
-  return response.json();
+  return { data: await response.json(), headers: response.headers };
 }
 
-async function fetchCategoryId(siteUrl, categoryName) {
+function loadAllCategories() {
+  if (!allCategoriesPromise) {
+    const params = { per_page: '100', orderby: 'name', order: 'asc', _fields: 'id,name,count' };
+
+    allCategoriesPromise = fetchJson('categories', { ...params, page: '1' }, CATEGORIES_ERROR)
+      .then(async ({ data, headers }) => {
+        const totalPages = Number(headers.get('x-wp-totalpages') ?? '1');
+        const remainingPages = await Promise.all(
+          Array.from({ length: Math.max(totalPages - 1, 0) }, (_, index) =>
+            fetchJson('categories', { ...params, page: String(index + 2) }, CATEGORIES_ERROR).then(
+              (result) => result.data,
+            ),
+          ),
+        );
+
+        return data.concat(...remainingPages);
+      })
+      .catch((error) => {
+        allCategoriesPromise = null;
+        throw error;
+      });
+  }
+
+  return allCategoriesPromise;
+}
+
+async function loadCategoryNamesById() {
+  const categories = await loadAllCategories();
+  return new Map(categories.map((category) => [category.id, category.name]));
+}
+
+async function fetchCategoryId(categoryName) {
   if (!categoryName || categoryName === 'All') {
     return null;
   }
@@ -137,107 +210,70 @@ async function fetchCategoryId(siteUrl, categoryName) {
     return null;
   }
 
-  const cacheKey = `${siteUrl}|${categoryName}`;
+  const categories = await loadAllCategories();
+  const exactMatch = categories.find(
+    (category) => category.name?.toLowerCase() === categoryName.toLowerCase(),
+  );
 
-  if (!categoryIdPromiseCache.has(cacheKey)) {
-    const url = new URL('/wp-json/wp/v2/categories', siteUrl);
-    url.searchParams.set('search', categoryName);
-    url.searchParams.set('per_page', '100');
-    url.searchParams.set('_fields', 'id,name');
-
-    const promise = fetchJson(
-      url,
-      'Failed to load WordPress categories. If this app is hosted on a different domain, WordPress CORS may need to be enabled.',
-    ).then((categories) => {
-      const exactMatch = categories.find(
-        (category) => category.name?.toLowerCase() === categoryName.toLowerCase(),
-      );
-
-      if (!exactMatch) {
-        throw new Error(`WordPress category "${categoryName}" was not found.`);
-      }
-
-      return exactMatch.id;
-    });
-
-    categoryIdPromiseCache.set(cacheKey, promise);
+  if (!exactMatch) {
+    throw new Error(`WordPress category "${categoryName}" was not found.`);
   }
 
-  return categoryIdPromiseCache.get(cacheKey);
+  return exactMatch.id;
 }
 
 export async function loadSundayReflectionCategories() {
-  const cacheKey = `${WORDPRESS_SITE_URL}|${WORDPRESS_CATEGORY || 'all'}`;
+  const categories = await loadAllCategories();
 
-  if (!categoriesPromiseCache.has(cacheKey)) {
-    const url = new URL('/wp-json/wp/v2/categories', WORDPRESS_SITE_URL);
-    url.searchParams.set('per_page', '100');
-    url.searchParams.set('orderby', 'name');
-    url.searchParams.set('order', 'asc');
-    url.searchParams.set('_fields', 'id,name,count');
-
-    const promise = fetchJson(
-      url,
-      'Failed to load WordPress categories. If this app is hosted on a different domain, WordPress CORS may need to be enabled.',
-    ).then((categories) => {
-      const names = categories
-        .map((category) => category.name)
-        .filter(Boolean)
-        .filter((name) => ALLOWED_CATEGORIES_LOWER.has(name.toLowerCase()))
-        .sort((a, b) => {
-          const ia = ALLOWED_CATEGORIES.findIndex((c) => c.toLowerCase() === a.toLowerCase());
-          const ib = ALLOWED_CATEGORIES.findIndex((c) => c.toLowerCase() === b.toLowerCase());
-          return ia - ib;
-        })
-        .map((name) => name.replace(/\b\w/g, (c) => c.toUpperCase()));
-
-      if (WORDPRESS_CATEGORY) {
-        return ['All', WORDPRESS_CATEGORY];
-      }
-
-      return ['All', ...names];
-    });
-
-    categoriesPromiseCache.set(cacheKey, promise);
+  if (WORDPRESS_CATEGORY) {
+    return ['All', WORDPRESS_CATEGORY];
   }
 
-  return categoriesPromiseCache.get(cacheKey);
+  const names = categories
+    .map((category) => category.name)
+    .filter(Boolean)
+    .filter((name) => ALLOWED_CATEGORIES_LOWER.has(name.toLowerCase()))
+    .sort((a, b) => {
+      const ia = ALLOWED_CATEGORIES.findIndex((c) => c.toLowerCase() === a.toLowerCase());
+      const ib = ALLOWED_CATEGORIES.findIndex((c) => c.toLowerCase() === b.toLowerCase());
+      return ia - ib;
+    })
+    .map((name) => name.replace(/\b\w/g, (c) => c.toUpperCase()));
+
+  return ['All', ...names];
 }
 
 export async function loadSundayReflectionsPage({ page = 1, perPage = 6, category = 'All' } = {}) {
   const resolvedCategory = WORDPRESS_CATEGORY || category;
-  const categoryId = await fetchCategoryId(WORDPRESS_SITE_URL, resolvedCategory);
-  const cacheKey = `${WORDPRESS_SITE_URL}|${resolvedCategory}|${page}|${perPage}`;
+  const cacheKey = `${resolvedCategory}|${page}|${perPage}`;
 
   if (!postsPagePromiseCache.has(cacheKey)) {
-    const url = new URL('/wp-json/wp/v2/posts', WORDPRESS_SITE_URL);
-    url.searchParams.set('per_page', String(perPage));
-    url.searchParams.set('page', String(page));
-    url.searchParams.set('_embed', '1');
+    const promise = (async () => {
+      const categoryId = await fetchCategoryId(resolvedCategory);
+      const params = {
+        per_page: String(perPage),
+        page: String(page),
+        _embed: POST_EMBEDS,
+        _fields: POST_FIELDS,
+      };
 
-    if (categoryId) {
-      url.searchParams.set('categories', String(categoryId));
-    }
+      if (categoryId) {
+        params.categories = String(categoryId);
+      }
 
-    const promise = fetch(url)
-      .then(async (response) => {
-        if (!response.ok) {
-          throw new Error(
-            'Failed to load WordPress posts directly. If this app is hosted on a different domain, WordPress CORS may need to be enabled.',
-          );
-        }
+      const [categoryNamesById, { data, headers }] = await Promise.all([
+        loadCategoryNamesById().catch(() => new Map()),
+        fetchJson('posts', params, POSTS_ERROR),
+      ]);
 
-        return {
-          totalPages: Number(response.headers.get('x-wp-totalpages') ?? '1'),
-          totalPosts: Number(response.headers.get('x-wp-total') ?? '0'),
-          posts: await response.json(),
-        };
-      })
-      .then((payload) => ({
-        ...payload,
-        posts: payload.posts.map(normalizePost),
-      }));
+      return {
+        totalPages: Number(headers.get('x-wp-totalpages') ?? '1'),
+        totalPosts: Number(headers.get('x-wp-total') ?? '0'),
+        posts: data.map((post) => normalizePost(post, categoryNamesById)),
+      };
+    })();
 
+    promise.catch(() => postsPagePromiseCache.delete(cacheKey));
     postsPagePromiseCache.set(cacheKey, promise);
   }
 
