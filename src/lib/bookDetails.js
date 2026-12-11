@@ -40,6 +40,10 @@ const TRAILERS = {
     type: 'file',
     src: 'https://res.cloudinary.com/dccp724cq/video/upload/v1791374525/BOOK_TRAILER_2_Do_You_Solemnly_Swear_dvwsjw.mp4',
   },
+  'a-price-for-genius': {
+    type: 'file',
+    src: '/trailers/a-price-for-genius-trailer.mp4',
+  },
 };
 
 export function createBookDetailProps(book) {
